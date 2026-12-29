@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session, joinedload, selectinload
 from app.core.database import get_db, get_next_ticket_id
 from app.core.security import get_current_customer, require_customer_for_betting
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.models.game_result import GameResult
 from app.models.ticket import Ticket, BetItem, DeletedTicket
 from app.models.issue import IssueTicket
@@ -19,6 +19,7 @@ from app.core.game_rules import evaluate_ticket_items, get_flat_compliments
 from app.core.game_timing import (
     get_ist_now,
     get_business_date,
+    get_ist_day_utc_bounds,
     is_game_slot_open,
     normalize_slot_name,
     get_all_game_slot_statuses,
@@ -329,6 +330,129 @@ def place_ticket(req: TicketCreateSchema, current_user: User = Depends(require_c
                         return format_ticket(recent_same_ticket)
 
 
+        # ── 1c. AUTHORITATIVE BLOCK & LIMIT ENFORCEMENT (Matches frontend checkBetEligibility) ──
+        norm_slot_for_limits = normalize_slot_name(req.gameSlot)
+
+        def _norm_bet_type(t: Optional[str]) -> str:
+            if not t:
+                return ""
+            up = str(t).strip().upper()
+            if up in ("SUPER", "DIRECT"):
+                return "DIRECT"
+            if up in ("BOX", "SHUFFLE"):
+                return "BOX"
+            return up
+
+        def _clean_num_val(n: str) -> str:
+            raw = (n or "").strip()
+            return raw.split(":", 1)[1].strip() if ":" in raw else raw
+
+        blocked_rules = (
+            db.query(BlockedNumberRule)
+            .filter(
+                (BlockedNumberRule.game_slot == "ALL")
+                | (BlockedNumberRule.game_slot == req.gameSlot)
+                | (BlockedNumberRule.game_slot == norm_slot_for_limits)
+            )
+            .all()
+        )
+        for item in req.items:
+            raw_n = item.number.strip()
+            clean_n = _clean_num_val(raw_n)
+            for b in blocked_rules:
+                b_num = (b.number or "").strip()
+                if b_num and (b_num == clean_n or b_num == raw_n):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Number cant be played — Number Overloaded! Not in Booked.",
+                    )
+
+        agency_limits_all = (
+            db.query(AgencyNumberLimit)
+            .filter(
+                (AgencyNumberLimit.game_slot == "ALL")
+                | (AgencyNumberLimit.game_slot == req.gameSlot)
+                | (AgencyNumberLimit.game_slot == norm_slot_for_limits)
+            )
+            .all()
+        )
+        user_id_str = str(user.id)
+        user_names_lower = {
+            (user.name or "").strip().lower(),
+            (user.username or "").strip().lower(),
+        } - {""}
+        matching_agency_limits = [
+            lim for lim in agency_limits_all
+            if lim.agency_id == "ALL"
+            or str(lim.agency_id) == user_id_str
+            or (lim.agency_name or "").strip().lower() in user_names_lower
+        ]
+
+        global_limit_rule = db.query(GlobalLimitRule).first()
+        global_limit_applies = bool(
+            global_limit_rule
+            and global_limit_rule.is_enabled
+            and (
+                global_limit_rule.game_slot == "ALL"
+                or global_limit_rule.game_slot == req.gameSlot
+                or global_limit_rule.game_slot == norm_slot_for_limits
+            )
+        )
+
+        if matching_agency_limits or global_limit_applies:
+            start_utc, end_utc = get_ist_day_utc_bounds(business_date)
+            existing_day_tickets = (
+                db.query(Ticket)
+                .options(selectinload(Ticket.items))
+                .filter(
+                    Ticket.user_id == user.id,
+                    Ticket.placed_at >= start_utc,
+                    Ticket.placed_at < end_utc,
+                    (Ticket.game_slot == req.gameSlot) | (Ticket.game_slot == norm_slot_for_limits),
+                )
+                .all()
+            )
+            counts_map = {}
+            for dt_tkt in existing_day_tickets:
+                for it in (dt_tkt.items or []):
+                    it_raw = (it.number or "").strip()
+                    it_clean = _clean_num_val(it_raw)
+                    it_type = _norm_bet_type(it.type)
+                    c = float(it.count or 1.0)
+                    k1 = (it_raw, it_type)
+                    counts_map[k1] = counts_map.get(k1, 0.0) + c
+                    if it_clean != it_raw:
+                        k2 = (it_clean, it_type)
+                        counts_map[k2] = counts_map.get(k2, 0.0) + c
+
+            pending_counts = {}
+            for item in req.items:
+                raw_n = item.number.strip()
+                clean_n = _clean_num_val(raw_n)
+                item_type_norm = _norm_bet_type(item.type)
+                req_cnt = float(item.count)
+                key_raw = (raw_n, item_type_norm)
+                already = counts_map.get(key_raw, counts_map.get((clean_n, item_type_norm), 0.0))
+                staged = pending_counts.get(key_raw, 0.0)
+                total_after = already + staged + req_cnt
+
+                for lim in matching_agency_limits:
+                    l_num = (lim.number or "").strip()
+                    if l_num and (l_num == clean_n or l_num == raw_n):
+                        if total_after > float(lim.max_count):
+                            raise HTTPException(
+                                status_code=400,
+                                detail="Number Overloaded! Not in Booked.",
+                            )
+
+                if global_limit_applies and total_after > float(global_limit_rule.default_max_count):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Number Overloaded! Not in Booked.",
+                    )
+
+                pending_counts[key_raw] = staged + req_cnt
+
         # Authoritative calculation of financial values
 
         calculated_items = []
@@ -599,11 +723,28 @@ def submit_issue(req: IssueCreateSchema, current_user: User = Depends(get_curren
     }
 
 @router.get("/limits")
-def get_customer_limits(db: Session = Depends(get_db)):
+def get_customer_limits(
+    current_user: User = Depends(get_current_customer),
+    db: Session = Depends(get_db),
+):
     blocked_rules = db.query(BlockedNumberRule).order_by(BlockedNumberRule.id.asc()).all()
     agency_limits = db.query(AgencyNumberLimit).order_by(AgencyNumberLimit.id.asc()).all()
     global_limit = db.query(GlobalLimitRule).first()
-    m_setting = db.query(MaintenanceSetting).filter(MaintenanceSetting.id == "default").first()
+
+    # Admins see all agency limits; customers only see global ('ALL') and their own limits
+    user_role = getattr(current_user.role, "value", str(current_user.role)).upper()
+    if user_role != UserRole.ADMIN.value:
+        uid_str = str(current_user.id)
+        u_names = {
+            (current_user.name or "").strip().lower(),
+            (current_user.username or "").strip().lower(),
+        } - {""}
+        agency_limits = [
+            l for l in agency_limits
+            if l.agency_id == "ALL"
+            or str(l.agency_id) == uid_str
+            or (l.agency_name or "").strip().lower() in u_names
+        ]
 
     return {
         "blockedNumbers": [

@@ -14,7 +14,7 @@ import type {
 import { authService } from '../services/authService';
 import { customerService } from '../services/customerService';
 import { adminService } from '../services/adminService';
-import { getWebSocketUrl } from '../services/api';
+import { getAuthToken, getWebSocketUrl } from '../services/api';
 import { evaluateTicket } from '../utils/gameRulesEngine';
 import { extractDateStr, getDefaultBillingSlot, getBusinessDateIST } from '../utils/dateUtils';
 
@@ -442,20 +442,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       } catch {}
 
-      try {
-        const lims = await customerService.getLimits();
-        if (lims) {
-          setBlockedNumbers(lims.blockedNumbers || []);
-          setAgencyNumberLimits(lims.agencyLimits || []);
-          setGlobalLimitRule(lims.globalLimit || { isEnabled: false, defaultMaxCount: 100, gameSlot: 'ALL' });
-          if (lims.maintenance) {
-            setMaintenanceState(lims.maintenance);
+      if (getAuthToken()) {
+        try {
+          const lims = await customerService.getLimits();
+          if (lims) {
+            setBlockedNumbers(lims.blockedNumbers || []);
+            setAgencyNumberLimits(lims.agencyLimits || []);
+            setGlobalLimitRule(lims.globalLimit || { isEnabled: false, defaultMaxCount: 100, gameSlot: 'ALL' });
+            if (lims.maintenance) {
+              setMaintenanceState(lims.maintenance);
+            }
+            if (lims.taken3DigitNumbers) {
+              setTaken3DigitNumbers(lims.taken3DigitNumbers);
+            }
           }
-          if (lims.taken3DigitNumbers) {
-            setTaken3DigitNumbers(lims.taken3DigitNumbers);
-          }
-        }
-      } catch {}
+        } catch {}
+      }
 
 
       if (currentUser && !isAdminLoggedIn) {
@@ -547,28 +549,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       } catch {}
 
-      try {
-        const lims = await customerService.getLimits().catch(() => null);
-        if (lims) {
-          const newBlks = lims.blockedNumbers || [];
-          setBlockedNumbers((prev) => (areBlockedNumbersEqual(prev, newBlks) ? prev : newBlks));
-          const newAgencyLimits = lims.agencyLimits || [];
-          setAgencyNumberLimits((prev) => (areAgencyLimitsEqual(prev, newAgencyLimits) ? prev : newAgencyLimits));
-          const newGlobal = lims.globalLimit || { isEnabled: false, defaultMaxCount: 100, gameSlot: 'ALL' };
-          setGlobalLimitRule((prev) => (areGlobalLimitsEqual(prev, newGlobal) ? prev : newGlobal));
-          if (lims.maintenance) {
-            setMaintenanceState((prev) => {
-              if (prev.isEnabled === lims.maintenance!.isEnabled && prev.message === lims.maintenance!.message) {
-                return prev;
-              }
-              return lims.maintenance!;
-            });
+      if (getAuthToken()) {
+        try {
+          const lims = await customerService.getLimits().catch(() => null);
+          if (lims) {
+            const newBlks = lims.blockedNumbers || [];
+            setBlockedNumbers((prev) => (areBlockedNumbersEqual(prev, newBlks) ? prev : newBlks));
+            const newAgencyLimits = lims.agencyLimits || [];
+            setAgencyNumberLimits((prev) => (areAgencyLimitsEqual(prev, newAgencyLimits) ? prev : newAgencyLimits));
+            const newGlobal = lims.globalLimit || { isEnabled: false, defaultMaxCount: 100, gameSlot: 'ALL' };
+            setGlobalLimitRule((prev) => (areGlobalLimitsEqual(prev, newGlobal) ? prev : newGlobal));
+            if (lims.maintenance) {
+              setMaintenanceState((prev) => {
+                if (prev.isEnabled === lims.maintenance!.isEnabled && prev.message === lims.maintenance!.message) {
+                  return prev;
+                }
+                return lims.maintenance!;
+              });
+            }
+            if (lims.taken3DigitNumbers) {
+              setTaken3DigitNumbers(lims.taken3DigitNumbers);
+            }
           }
-          if (lims.taken3DigitNumbers) {
-            setTaken3DigitNumbers(lims.taken3DigitNumbers);
-          }
-        }
-      } catch {}
+        } catch {}
+      }
 
 
       if (isAdminLoggedIn) {
@@ -721,6 +725,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               }
 
               case 'LIMITS_UPDATED': {
+                if (!getAuthToken()) break;
                 customerService.getLimits().then((lims) => {
                   if (lims) {
                     if (lims.blockedNumbers) setBlockedNumbers(lims.blockedNumbers);
