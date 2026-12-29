@@ -26,18 +26,42 @@ security_bearer = HTTPBearer(auto_error=False)
 
 # ── Simple In-Memory Rate Limiter for Auth Endpoints ─────────────────────────
 _login_attempts = defaultdict(list)
+_RATE_LIMIT_MAX_KEYS = 1000
+
+def _get_client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for") or request.headers.get("X-Forwarded-For")
+    if fwd:
+        first_ip = fwd.split(",")[0].strip()
+        if first_ip:
+            return first_ip
+    real_ip = request.headers.get("x-real-ip") or request.headers.get("X-Real-IP")
+    if real_ip and real_ip.strip():
+        return real_ip.strip()
+    return request.client.host if request.client else "unknown"
 
 def check_rate_limit(request: Request, max_requests: int = 15, window_seconds: int = 60):
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = _get_client_ip(request)
     now = time.time()
+
+    # Periodically prune stale IP keys so memory stays bounded
+    if len(_login_attempts) > _RATE_LIMIT_MAX_KEYS:
+        stale_keys = [
+            ip for ip, ts_list in list(_login_attempts.items())
+            if not ts_list or (now - ts_list[-1]) >= window_seconds
+        ]
+        for ip in stale_keys:
+            _login_attempts.pop(ip, None)
+
     attempts = _login_attempts[client_ip]
-    _login_attempts[client_ip] = [t for t in attempts if now - t < window_seconds]
-    if len(_login_attempts[client_ip]) >= max_requests:
+    recent = [t for t in attempts if now - t < window_seconds]
+    if len(recent) >= max_requests:
+        _login_attempts[client_ip] = recent
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many login requests. Please wait a minute before trying again.",
         )
-    _login_attempts[client_ip].append(now)
+    recent.append(now)
+    _login_attempts[client_ip] = recent
 
 # ── Secure Password Hashing (Argon2id / bcrypt + Legacy SHA-256 Migration) ────
 
@@ -188,9 +212,6 @@ def get_current_admin(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token payload")
         
     user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        user = db.query(User).filter(User.role == UserRole.ADMIN).first()
-
     if not user:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
 

@@ -127,6 +127,24 @@ class ConnectionManager:
             except RuntimeError:
                 pass
 
+    async def send_to_user_and_role(self, user_id: Optional[str], role: str, message: Dict[str, Any]):
+        """Deliver a private event once to each matching user and role socket."""
+        targets: Set[WebSocket] = set()
+        if user_id:
+            targets.update(self.user_connections.get(str(user_id), set()))
+        targets.update(self.role_connections.get(str(role).upper(), set()))
+        if not targets:
+            return
+        text_data = json.dumps(message)
+        dead = []
+        for conn in list(targets):
+            try:
+                await conn.send_text(text_data)
+            except Exception:
+                dead.append(conn)
+        for d in dead:
+            self.disconnect(d)
+
     def broadcast_role_sync(self, role: str, message: Dict[str, Any]):
         """Thread-safe role-targeted broadcast called from synchronous route handlers."""
         loop = self._loop
@@ -136,6 +154,20 @@ class ConnectionManager:
             try:
                 running_loop = asyncio.get_running_loop()
                 running_loop.create_task(self.broadcast_role(role, message))
+            except RuntimeError:
+                pass
+
+    def send_to_user_and_role_sync(self, user_id: Optional[str], role: str, message: Dict[str, Any]):
+        """Thread-safe private delivery to owning user + target role (e.g. ADMIN)."""
+        loop = self._loop
+        if loop and loop.is_running():
+            asyncio.run_coroutine_threadsafe(
+                self.send_to_user_and_role(user_id, role, message), loop
+            )
+        else:
+            try:
+                running_loop = asyncio.get_running_loop()
+                running_loop.create_task(self.send_to_user_and_role(user_id, role, message))
             except RuntimeError:
                 pass
 
