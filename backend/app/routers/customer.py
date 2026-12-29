@@ -422,11 +422,15 @@ def place_ticket(req: TicketCreateSchema, current_user: User = Depends(require_c
                 db.commit()
                 db.refresh(new_ticket)
                 formatted = format_ticket(new_ticket)
-                ws_manager.broadcast_sync({
-                    "type": "TICKET_CREATED",
-                    "ticket": formatted,
-                    "userId": str(current_user.id),
-                })
+                ws_manager.send_to_user_and_role_sync(
+                    str(current_user.id),
+                    "ADMIN",
+                    {
+                        "type": "TICKET_CREATED",
+                        "ticket": formatted,
+                        "userId": str(current_user.id),
+                    },
+                )
                 return formatted
             except Exception as exc:
                 db.rollback()
@@ -531,12 +535,16 @@ def delete_user_ticket(ticket_id: str, current_user: User = Depends(get_current_
 
         db.delete(ticket)
         db.commit()
-        ws_manager.broadcast_sync({
-            "type": "TICKET_DELETED",
-            "ticketId": str(ticket_id),
-            "userId": str(current_user.id),
-            "businessDate": b_date,
-        })
+        ws_manager.send_to_user_and_role_sync(
+            str(current_user.id),
+            "ADMIN",
+            {
+                "type": "TICKET_DELETED",
+                "ticketId": str(ticket_id),
+                "userId": str(current_user.id),
+                "businessDate": b_date,
+            },
+        )
         return {"success": True, "message": f"Bill #{ticket_id} deleted successfully"}
     except Exception as exc:
         db.rollback()

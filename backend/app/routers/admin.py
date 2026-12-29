@@ -114,7 +114,7 @@ def set_all_users_status(status_payload: dict, admin_user: User = Depends(get_cu
     is_active = bool(status_payload.get("isActive", True))
     db.query(User).filter(User.role == UserRole.CUSTOMER).update({"is_active": is_active}, synchronize_session="fetch")
     db.commit()
-    ws_manager.broadcast_sync({"type": "USERS_UPDATED"})
+    ws_manager.broadcast_role_sync("ADMIN", {"type": "USERS_UPDATED"})
     if not is_active:
         ws_manager.broadcast_role_sync("CUSTOMER", {"type": "USER_DEACTIVATED"})
     return {"message": f"All users status updated to {'Active' if is_active else 'Deactivated'}"}
@@ -125,12 +125,6 @@ def toggle_user_status(user_id: str, status_payload: Optional[dict] = None, admi
     clean_id = str(user_id).strip()
     user = db.query(User).filter(User.id == clean_id).first()
     if not user:
-        user = db.query(User).filter(
-            (func.lower(User.id) == clean_id.lower()) |
-            (func.lower(User.name) == clean_id.lower()) |
-            (func.lower(User.username) == clean_id.lower())
-        ).first()
-    if not user:
         raise HTTPException(status_code=404, detail="User not found")
     
     if status_payload and "isActive" in status_payload and status_payload["isActive"] is not None:
@@ -140,7 +134,7 @@ def toggle_user_status(user_id: str, status_payload: Optional[dict] = None, admi
         
     db.commit()
     db.refresh(user)
-    ws_manager.broadcast_sync({"type": "USERS_UPDATED"})
+    ws_manager.broadcast_role_sync("ADMIN", {"type": "USERS_UPDATED"})
     if user.is_active is False:
         ws_manager.send_to_user_sync(user.id, {"type": "USER_DEACTIVATED", "userId": str(user.id)})
     return {"id": user.id, "isActive": user.is_active, "message": "User status updated successfully"}
@@ -152,9 +146,7 @@ def change_user_password(user_id: str, payload: dict, admin_user: User = Depends
     if not new_password or len(str(new_password).strip()) < 1:
         raise HTTPException(status_code=400, detail="Password cannot be empty")
 
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        user = db.query(User).filter((User.name == user_id) | (User.username == user_id)).first()
+    user = db.query(User).filter(User.id == str(user_id).strip()).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
@@ -169,9 +161,7 @@ def update_user_mode(user_id: str, payload: dict, admin_user: User = Depends(get
     if not mode:
         raise HTTPException(status_code=400, detail="Mode / Commission rate is required")
 
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        user = db.query(User).filter((User.name == user_id) | (User.username == user_id)).first()
+    user = db.query(User).filter(User.id == str(user_id).strip()).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
@@ -182,9 +172,7 @@ def update_user_mode(user_id: str, payload: dict, admin_user: User = Depends(get
 
 @router.delete("/users/{user_id}")
 def delete_user(user_id: str, admin_user: User = Depends(get_current_admin), db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        user = db.query(User).filter((User.name == user_id) | (User.username == user_id)).first()
+    user = db.query(User).filter(User.id == str(user_id).strip()).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     
@@ -610,12 +598,16 @@ def delete_admin_ticket(ticket_id: str, admin_user: User = Depends(get_current_a
         deleted_uid = str(ticket.user_id) if ticket.user_id else None
         db.delete(ticket)
         db.commit()
-        ws_manager.broadcast_sync({
-            "type": "TICKET_DELETED",
-            "ticketId": str(ticket_id),
-            "userId": deleted_uid,
-            "businessDate": b_date,
-        })
+        ws_manager.send_to_user_and_role_sync(
+            deleted_uid,
+            "ADMIN",
+            {
+                "type": "TICKET_DELETED",
+                "ticketId": str(ticket_id),
+                "userId": deleted_uid,
+                "businessDate": b_date,
+            },
+        )
         return {"success": True, "message": f"Bill #{ticket_id} deleted successfully"}
     except Exception as exc:
         db.rollback()
